@@ -1,0 +1,10 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# 本地运行产生的临时库（种子库 data/app.db、data/test_app.db 仍随仓跟踪）
+*.db-journal
+*.db-wal
+*.db-shm

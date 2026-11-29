@@ -30,7 +30,36 @@ class PublishIn(BaseModel):
 @router.get("")
 def list_proposals(user=Depends(current_user)):
     with connect() as conn:
-        return rows_to_list(conn.execute("SELECT * FROM proposals ORDER BY id DESC").fetchall())
+        out = rows_to_list(conn.execute("SELECT * FROM proposals ORDER BY id DESC").fetchall())
+        # voteseal-bugfix-03：列表一次性附时锁对照，孤行不得在提案页假绿
+        latest = conn.execute(
+            "SELECT t.* FROM timelock_queue t JOIN ("
+            "  SELECT proposal_id, MAX(id) max_id FROM timelock_queue GROUP BY proposal_id"
+            ") m ON m.max_id=t.id"
+        ).fetchall()
+        qmap = {q["proposal_id"]: q for q in latest}
+        for data in out:
+            q = qmap.get(data["id"])
+            if q is None:
+                data["timelock"] = None
+                continue
+            queue_status = q["status"]
+            if queue_status in ("queued", "ready"):
+                aligned = data["status"] == "queued"
+            elif queue_status == "executed":
+                aligned = data["status"] == "executed"
+            elif queue_status == "vetoed":
+                aligned = data["status"] == "vetoed"
+            else:
+                aligned = data["status"] in ("cancelled", "queued")
+            data["timelock"] = {
+                "queue_id": q["id"],
+                "code": q["code"],
+                "queue_status": queue_status,
+                "proposal_status": data["status"],
+                "aligned": aligned,
+            }
+        return out
 
 
 @router.get("/{proposal_id}")
@@ -45,6 +74,30 @@ def get_proposal(proposal_id: int, user=Depends(current_user)):
                 "SELECT * FROM ballots WHERE proposal_id=? ORDER BY id", (proposal_id,)
             ).fetchall()
         )
+        # voteseal-bugfix-03：提案详情附时锁对照，孤行不得显示为已排队齐套
+        q = conn.execute(
+            "SELECT * FROM timelock_queue WHERE proposal_id=? ORDER BY id DESC LIMIT 1",
+            (proposal_id,),
+        ).fetchone()
+        if q is None:
+            data["timelock"] = None
+        else:
+            queue_status = q["status"]
+            if queue_status in ("queued", "ready"):
+                aligned = data["status"] == "queued"
+            elif queue_status == "executed":
+                aligned = data["status"] == "executed"
+            elif queue_status == "vetoed":
+                aligned = data["status"] == "vetoed"
+            else:
+                aligned = data["status"] in ("cancelled", "queued")
+            data["timelock"] = {
+                "queue_id": q["id"],
+                "code": q["code"],
+                "queue_status": queue_status,
+                "proposal_status": data["status"],
+                "aligned": aligned,
+            }
         return data
 
 

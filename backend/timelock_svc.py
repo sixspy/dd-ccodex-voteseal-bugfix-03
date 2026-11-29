@@ -1,6 +1,7 @@
 """时锁队列。"""
 from __future__ import annotations
 
+import sqlite3
 import time
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -20,10 +21,32 @@ class QueueIn(BaseModel):
     note: str = ""
 
 
+def _with_alignment(conn, row: sqlite3.Row) -> dict:
+    """队列行附提案态与账实对照：aligned=False 即孤行（有队列、提案未排队）。"""
+    data = row_to_dict(row)
+    prop = conn.execute(
+        "SELECT status FROM proposals WHERE id=?", (row["proposal_id"],)
+    ).fetchone()
+    prop_status = prop["status"] if prop else None
+    data["proposal_status"] = prop_status
+    # 对照表：队列在 queued/ready 时提案必须已 queued；终态三者各自对齐
+    if row["status"] in ("queued", "ready"):
+        aligned = prop_status == "queued"
+    elif row["status"] == "executed":
+        aligned = prop_status == "executed"
+    elif row["status"] == "vetoed":
+        aligned = prop_status == "vetoed"
+    else:  # cancelled
+        aligned = prop_status in ("cancelled", "queued")
+    data["aligned"] = aligned
+    return data
+
+
 @router.get("")
 def list_queue(user=Depends(current_user)):
     with connect() as conn:
-        return rows_to_list(conn.execute("SELECT * FROM timelock_queue ORDER BY id DESC").fetchall())
+        rows = conn.execute("SELECT * FROM timelock_queue ORDER BY id DESC").fetchall()
+        return [_with_alignment(conn, r) for r in rows]
 
 
 @router.get("/{queue_id}")
@@ -32,7 +55,7 @@ def get_queue(queue_id: int, user=Depends(current_user)):
         row = conn.execute("SELECT * FROM timelock_queue WHERE id=?", (queue_id,)).fetchone()
         if not row:
             raise HTTPException(404, "时锁条目不存在")
-        return row_to_dict(row)
+        return _with_alignment(conn, row)
 
 
 @router.post("/enqueue")
@@ -40,6 +63,15 @@ def enqueue(body: QueueIn, user=Depends(require_roles("admin", "delegate"))):
     key = f"timelock-enqueue:{body.proposal_id}"
     with connect() as conn:
         if not try_acquire(conn, key, user["username"], "enqueue"):
+            # 入队回写互斥：败者只记一道争用痕，不写队列、不改提案
+            audit(
+                conn,
+                user["username"],
+                "timelock.enqueue.contention",
+                f"proposal:{body.proposal_id}",
+                f"code={body.code}",
+            )
+            conn.commit()
             raise HTTPException(409, "入队争用中")
         try:
             prop = conn.execute("SELECT * FROM proposals WHERE id=?", (body.proposal_id,)).fetchone()
@@ -61,11 +93,26 @@ def enqueue(body: QueueIn, user=Depends(require_roles("admin", "delegate"))):
                 "VALUES(?,?,?,?,?,?,?)",
                 (body.code, body.proposal_id, prop["council_id"], "queued", eta, now, body.note),
             )
-            # BUGFIX-03 埋雷：enqueue 插入队列后跳过提案 status=queued
-            # conn.execute("UPDATE proposals SET status='queued' WHERE id=?", (body.proposal_id,))
+            qid = cur.lastrowid
+            # voteseal-bugfix-03 甲路径：队列插入与提案改态同事务双写联查。
+            # 回写缺失或未命中即抛错，由 except 整笔回滚，正式时锁零增。
+            upd = conn.execute(
+                "UPDATE proposals SET status='queued' WHERE id=? AND status='passed'",
+                (body.proposal_id,),
+            )
+            if upd.rowcount != 1:
+                raise RuntimeError("提案排队回写未命中，整笔回滚")
+            check = conn.execute(
+                "SELECT status FROM proposals WHERE id=?", (body.proposal_id,)
+            ).fetchone()
+            if check is None or check["status"] != "queued":
+                raise RuntimeError("提案排队回写账实不符，整笔回滚")
             audit(conn, user["username"], "timelock.enqueue", body.code, f"eta={eta}")
             conn.commit()
-            qid = cur.lastrowid
+        except Exception:
+            # 甲路径：提案未改排队则整笔回滚队列行，不留孤行
+            conn.rollback()
+            raise
         finally:
             release(conn, key, user["username"])
             conn.commit()

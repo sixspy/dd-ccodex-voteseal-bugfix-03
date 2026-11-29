@@ -19,6 +19,12 @@ class LockBody(BaseModel):
 
 
 def try_acquire(conn, resource_key: str, holder: str, reason: str = "") -> bool:
+    """入队回写互斥锁（voteseal-bugfix-03）。
+
+    并发两路同时 INSERT 同一 resource_key 时，UNIQUE 约束会让后到者抛
+    IntegrityError；此处 INSERT OR IGNORE 后回读裁决，保证无锁双成不发生。
+    败者不在此函数留痕，由调用方只记一道争用痕（失败者只记争用痕）。
+    """
     existing = conn.execute(
         "SELECT * FROM resource_locks WHERE resource_key=?", (resource_key,)
     ).fetchone()
@@ -26,10 +32,14 @@ def try_acquire(conn, resource_key: str, holder: str, reason: str = "") -> bool:
         return False
     if existing:
         return True
-    conn.execute(
-        "INSERT INTO resource_locks(resource_key,holder,reason,created_at) VALUES(?,?,?,?)",
+    cur = conn.execute(
+        "INSERT OR IGNORE INTO resource_locks(resource_key,holder,reason,created_at) "
+        "VALUES(?,?,?,?)",
         (resource_key, holder, reason, time.time()),
     )
+    if cur.rowcount == 0:
+        # 并发对撞：另一路已抢先插入，本路判负
+        return False
     return True
 
 

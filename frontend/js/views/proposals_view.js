@@ -37,7 +37,10 @@ window.VSProposals = {
           <tbody>
             <tr v-for="r in rows" :key="r.id">
               <td>{{ r.code }}</td><td>{{ r.title }}</td>
-              <td><span class="tag">{{ r.status }}</span></td>
+              <td>
+                <span class="tag" :class="r.status==='queued'?'ok':''">{{ r.status }}</span>
+                <span v-if="r.timelock && !r.timelock.aligned" class="tag bad">孤行误显：队列在而提案未排队</span>
+              </td>
               <td>{{ r.yes_power }} / {{ r.no_power }} / {{ r.abstain_power }}</td>
               <td>
                 <button class="btn ghost" @click="open(r.id)">打开</button>
@@ -58,6 +61,13 @@ window.VSProposals = {
       <h2>提案详情 {{ detail.code }}</h2>
       <p>{{ detail.body }}</p>
       <p>调用摘要：{{ detail.calldata_digest }} · 快照 {{ detail.snapshot_id }}</p>
+      <p v-if="detail.timelock">
+        时锁 {{ detail.timelock.code }}：队列态
+        <span class="tag warn">{{ detail.timelock.queue_status }}</span>
+        · 提案态 <span class="tag">{{ detail.timelock.proposal_status }}</span>
+        <span v-if="detail.timelock.aligned" class="tag ok">账实相符</span>
+        <span v-else class="tag bad">孤行：不得按已排队齐套处理</span>
+      </p>
     </div>
   </div>`
 };

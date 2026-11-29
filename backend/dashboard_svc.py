@@ -22,8 +22,17 @@ def dashboard(user=Depends(current_user)):
             ).fetchall()
         }
         queue_ready = c("SELECT COUNT(*) FROM timelock_queue WHERE status='ready'")
-        # BUGFIX-03 埋雷：孤行队列仍当已排队假绿
-        queue_queued = c("SELECT COUNT(*) FROM timelock_queue WHERE status='queued'")
+        # voteseal-bugfix-03：孤行队列（提案未排队）不得计入已排队假绿，单列孤行
+        queue_queued = c(
+            "SELECT COUNT(*) FROM timelock_queue q "
+            "JOIN proposals p ON p.id=q.proposal_id "
+            "WHERE q.status='queued' AND p.status='queued'"
+        )
+        queue_orphan = c(
+            "SELECT COUNT(*) FROM timelock_queue q "
+            "JOIN proposals p ON p.id=q.proposal_id "
+            "WHERE q.status IN ('queued','ready') AND p.status!='queued'"
+        )
         frozen_snaps = c("SELECT COUNT(*) FROM power_snapshots WHERE status='frozen'")
         active_delegates = c("SELECT COUNT(*) FROM delegates WHERE status='active'")
         return {
@@ -36,6 +45,7 @@ def dashboard(user=Depends(current_user)):
             "frozen_snapshots": frozen_snaps,
             "proposals_by_status": by_status,
             "timelock_queued": queue_queued,
+            "timelock_orphan": queue_orphan,
             "timelock_ready": queue_ready,
             "receipts": c("SELECT COUNT(*) FROM execution_receipts"),
             "vetoes": c("SELECT COUNT(*) FROM veto_records"),
